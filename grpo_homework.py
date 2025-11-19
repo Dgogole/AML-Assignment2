@@ -23,6 +23,7 @@ from transformers import AutoTokenizer, AutoModelForCausalLM
 from datasets import load_dataset
 from tqdm import tqdm
 import numpy as np
+import copy
 
 
 # ============================================================================
@@ -186,21 +187,23 @@ def compute_policy_loss(logprobs, old_logprobs, advantages, loss_mask, clip_eps=
     # ========================================================================
     # TODO 3: Implement PPO-style policy loss (6-10 lines)
     # ========================================================================
-
     # YOUR CODE HERE (6-10 lines)
     # 根据loss_mask,计算ratio
-    ratio = exp(logprobs - old_logprobs)
-    if ratio < 1 - clip_eps:
-        clipped_ratio = 1 - clip_eps
-    elif ratio > 1 + clip_eps:
-        clipped_ratio = 1 + clip_eps
-    else:
-        clipped_ratio = ratio
-    min_ratio = min(ratio, clipped_ratio)
-    kl_ratio = exp(old_logprobs - logprobs)
-    kl_diversity = kl_ratio - log(kl_ratio) - 1
-    result = min_ratio*advantages - kl_diversity
-    loss = result.mean(dim=0)
+    ratio = torch.exp(logprobs - old_logprobs)
+    clipped_ratio = torch.clamp(
+        ratio,
+        min=1 - clip_eps,
+        max=1 + clip_eps
+    )
+    clipped_loss = torch.minimum(ratio*advantages, clipped_ratio*advantages)
+    kl_ratio = torch.exp(old_logprobs - logprobs) - (old_logprobs - logprobs) - 1
+    loss = clipped_loss - kl_ratio*0.1
+    loss = (clipped_loss * loss_mask).sum(dim=1) 
+    loss_denominator = loss_mask.sum(dim=1)
+    # # 给分母一个下限防止除0
+    valid_token_count = torch.clamp(loss_denominator, min=1e-8)
+    loss = loss / valid_token_count
+    loss = loss.mean(dim=0)
     # END TODO 3
     # ========================================================================
 
@@ -210,6 +213,33 @@ def compute_policy_loss(logprobs, old_logprobs, advantages, loss_mask, clip_eps=
 # ============================================================================
 # Part 4: Training Loop
 # ============================================================================
+
+def create_attention_mask(meaningful_lengths, max_new_tokens: int) -> torch.Tensor:
+    """
+    根据有效长度列表和最大序列长度，构造 Attention Mask。
+
+    参数:
+        meaningful_lengths: 每个序列的有效长度（非填充部分）。
+        max_new_tokens (int): 目标序列的最大长度。
+
+    返回:
+        torch.Tensor: Attention Mask 张量，形状为 (num_sequences, max_new_tokens)。
+    """
+    lengths_tensor = torch.tensor(meaningful_lengths, dtype=torch.long).unsqueeze(1)
+    # 2. 创建列索引张量，形状为 (1, M)
+    # M 即 max_new_tokens。这个张量是 [0, 1, 2, ..., max_new_tokens - 1]
+    column_indices = torch.arange(max_new_tokens, dtype=torch.long)
+    
+    # 3. 执行广播比较
+    # 核心操作：比较 lengths_tensor (N, 1) 和 column_indices (1, M)。
+    # 结果是一个布尔张量，形状为 (N, M)。
+    # 逻辑是：如果索引 < 有效长度，则为 True (有效，即填 1)；否则为 False (填充，即填 0)。
+    mask_tensor_bool = column_indices < lengths_tensor
+    
+    # 4. 转换为整数类型 (1 和 0)
+    attention_mask = mask_tensor_bool.int()
+    
+    return attention_mask
 
 def generate_completions(model, tokenizer, input_ids, attention_mask,
                         max_new_tokens=256, temperature=1.0, num_samples=4):
@@ -241,38 +271,59 @@ def generate_completions(model, tokenizer, input_ids, attention_mask,
             attention_mask=attention_mask_repeated,
             max_new_tokens=max_new_tokens, # 
             do_sample=True,
-            temperature=temperature,
+            temperature=temperature, # temp需要是1
             pad_token_id=tokenizer.pad_token_id,
             eos_token_id=tokenizer.eos_token_id,
         )
-
+        
     # Decode completions
     completions = []
+    meaningful_lengths = []
     for output in outputs:
         # Get only the generated part (exclude prompt)
         prompt_len = input_ids.shape[1]
         generated_ids = output[prompt_len:]
         completion = tokenizer.decode(generated_ids, skip_special_tokens=True)
         completions.append(completion)
+        # 使用 torch.where 更简洁地查找第一个 EOS 的索引
+        eos_indices = torch.where(generated_ids == tokenizer.eos_token_id)[0]
+        if eos_indices.numel() > 0:
+            # 找到了 EOS 标记
+            # 第一个 EOS 的索引就是有意义部分的长度（不包含 EOS 标记本身）
+            # 如果包含 EOS 标记，则长度为 eos_index + 1
+            eos_index = eos_indices[0].item()
+            # 长度计算：
+            # 如果您想**包含** EOS token：
+            # meaningful_len = eos_index + 1 
+            # 如果您想**排除** EOS token（通常用于计算实际文本长度）：
+            meaningful_len = eos_index 
+        else:
+            # 没有找到 EOS 标记，说明序列被 max_new_tokens 截断了
+            # 有意义部分的长度就是整个生成部分的长度
+            meaningful_len = generated_ids.shape[0]
+        meaningful_lengths.append(meaningful_len)
+
+    completion_mask = create_attention_mask(meaningful_lengths, max_new_tokens)
+    output_mask = torch.cat((attention_mask_repeated, completion_mask), dim=1)
 
     return {
-        "output_ids": outputs, # (num_samples x batch_size, max_new_tokens)
-        "completions": completions, # (num_samples x batch_size, )
-        "prompt_length": input_ids.shape[1], # (batch_size, )
-        "completion_length": outputs.shape[1] - input_ids.shape[1] # (batch_size, )
+        "output_ids": outputs, # (num_samples x batch_size, input_max_tokens + max_new_tokens)
+        "output_mask": output_mask, # (num_samples x batch_size, input_max_tokens + max_new_tokens)
+        "completions": completions, # list [num_samples x batch_size, ]
+        "completion_mask": completion_mask,
+        "input_len": input_ids.shape[1] # int: input_max_tokens
     }
 
 
-def compute_logprobs_from_model(model, input_ids, attention_mask, completions_length):
+def compute_logprobs_from_model(model, input_ids, attention_mask, input_len):
     """
     Compute log probabilities for given sequences.
 
     Args:
         model: The language model
-        input_ids: Input token ids, shape (batch_size, seq_len)
-        attention_mask: Attention mask, shape (batch_size, seq_len)
-        completions_length: complestions_length (batch_size , )
-        # TODO: 需要添加vocab probability的选取
+        input_ids: Input token ids, shape (num_samples x batch_size, seq_len)
+        attention_mask: Attention mask, shape (num_samples x batch_size, seq_len)
+        input_len: input_len, int
 
     Returns:
         logprobs: Log probabilities, shape (batch_size, seq_len)
@@ -283,16 +334,19 @@ def compute_logprobs_from_model(model, input_ids, attention_mask, completions_le
     logits = model(
         input_ids=input_ids, 
         attention_mask=attention_mask,
-        
-    ).logits  # 形状: (batch_size, total_seq_len, vocab_size)
-
-    # YOUR CODE HERE (6-8 lines)
-    raise NotImplementedError("TODO 4: Implement log probability computation")
-
+    ).logits  # (batch_size, total_seq_len, vocab_size)
+    logits = logits[:, input_len-1:, :] # (batch_size, complention_seq_len+1, vocab_size)
+    completion_ids = input_ids[:, input_len-1:] # (batch_size, complention_seq_len+1)
+    log_probs = F.log_softmax(logits, dim=-1) # 形状: (batch_size, seq_len, vocab_size) 
+    # 1.展开 2.gather 3.移位 获取对应值的logits分数
+    target_token_indices = completion_ids.unsqueeze(-1)  # (batch_size, complention_seq_len+1, 1)
+    selected_logits = torch.gather(logits, dim=2, index=target_token_indices) 
+    token_logits = selected_logits.squeeze(-1) # (batch_size, complention_seq_len+1)
+    completion_logits = token_logits[:, :-1] # (batch_size, complention_seq_len)
     # END TODO 4
     # ========================================================================
 
-    return logprobs
+    return completion_logits
 
 
 def train_grpo(
@@ -320,6 +374,13 @@ def train_grpo(
         clip_eps: PPO clipping epsilon
         max_new_tokens: Maximum number of tokens to generate
     """
+    # 深拷贝当前模型创建参考模型，参考模型用于计算 KL 散度，其参数不参与梯度更新。
+    ref_model = copy.deepcopy(model)
+    for param in ref_model.parameters():
+        param.requires_grad = False
+
+    # 将模型设置为训练模式（启用 dropout 等）。
+    model.train()
 
     for epoch in range(num_epochs):
         print(f"\n{'='*60}")
@@ -334,10 +395,10 @@ def train_grpo(
 
         for batch_idx, batch in enumerate(progress_bar):
             # Move data to device
-            input_ids = batch["input_ids"].to(device)
+            input_ids = batch["input_ids"].to(device) # (batch_size, )
             attention_mask = batch["attention_mask"].to(device)
-            answers = batch["answer"] # list (batch_size, )
-
+            answers = batch["answer"] # list [batch_size, ]
+            
             # ====================================================================
             # TODO 5: Implement the GRPO training step (8-10 lines)
             # ====================================================================
@@ -345,23 +406,38 @@ def train_grpo(
             outputs = generate_completions(model=model, tokenizer=tokenizer, input_ids=input_ids, attention_mask=attention_mask,\
                 max_new_tokens=max_new_tokens, num_samples=group_size) 
             completions = outputs["completions"] 
-            completions_length = outputs["completion_length"] 
-            answers = answers.repeat_interleave(num_samples=group_size, dim=0) # (group_size*batch_size, max_len)
+            answers = [
+                item 
+                for item in answers
+                for _ in range(group_size)
+            ]
+
             # 2.回答评分
-            rewards = compute_reward(completions=completions, ground_truth_answers=answers) # (group_size*batch_size, 1)
+            rewards = compute_reward(completions=completions, ground_truth_answers=answers) # (group_size x batch_size, )
             # 3.计算组内优势
             # (group_size*batch_size, 1)
             advantages = compute_advantages_grpo(rewards, group_size)
             # 4.计算grpo_loss
             # (1) 得到输出概率分布
+            output_mask = outputs["output_mask"]
+            output_id = outputs["output_ids"]
+            input_len = outputs["input_len"]
+            completion_mask = outputs["completion_mask"]
+            log_prob = compute_logprobs_from_model(model, output_id, output_mask, input_len) # [8, 256]
+            with torch.no_grad():
+                ref_prob = compute_logprobs_from_model(ref_model, output_id, output_mask, input_len)
+            # (2) 根据概率分布和组内优势计算损失
+            loss = compute_policy_loss(log_prob, ref_prob, advantages, completion_mask, clip_eps)   
+            # 反向传播及参数更新：
+            optimizer.zero_grad()           # 清除上一步梯度。
+            loss.backward()                 # 计算梯度。
+            torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=0.1)  # 可选：裁剪梯度以防梯度爆炸。
+            optimizer.step()                # 更新模型参数。
 
-            grpo_loss = compute_policy_loss()
-            # YOUR CODE HERE (8-10 lines for the main training logic)
-            raise NotImplementedError("TODO 5: Implement GRPO training step")
-
+            # 更新参考模型，使其与当前模型保持一致。
+            ref_model.load_state_dict(model.state_dict())
             # END TODO 5
             # ====================================================================
-
             # Logging
             total_loss += loss.item()
             total_reward += rewards.mean().item()
@@ -372,8 +448,8 @@ def train_grpo(
                 "reward": f"{rewards.mean().item():.4f}",
                 "avg_reward": f"{total_reward/num_batches:.4f}",
             })
-            
 
+        # 输出该epoch的指标
         avg_loss = total_loss / num_batches
         avg_reward = total_reward / num_batches
         print(f"\nEpoch {epoch + 1} Summary:")
@@ -387,16 +463,13 @@ def train_grpo(
 
 def main():
     # Configuration
-    if len(sys.argv) < 2:
-        print("Usage: python grpo_homework.py <MODEL_PATH>")
-        sys.exit(1)
-    model_path = sys.argv[1]
+    model_path = r"D:\UserData\课程\高级机器学习\HW2\qwen2.5_1.5B"
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     batch_size = 2  # Small batch size for homework
     group_size = 4  # Number of samples per prompt
     num_epochs = 1
     learning_rate = 1e-6
-    max_new_tokens = 128
+    max_new_tokens = 256
 
     print("Loading tokenizer and model...")
     tokenizer = AutoTokenizer.from_pretrained(model_path)
